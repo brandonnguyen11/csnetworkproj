@@ -1,0 +1,2 @@
+Hello from the CS/CE 4390 HTTP server!
+This is a plain text file served over raw TCP sockets using HTTP/1.0.
