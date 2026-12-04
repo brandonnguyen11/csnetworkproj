@@ -1,77 +1,80 @@
 # CS/CE 4390 Project: HTTP Server and Client
 
-An HTTP/1.0 file server, a client library and an interactive menu, written in **Python 3** using only the
-`socket` and `threading` modules for networking. No HTTP library (`http.server`, `http.client`,
-`urllib`, `requests`, …) is imported anywhere. Every request and reply is built and parsed by hand.
+This project is a small HTTP/1.0 system written in Python 3. It has three parts: a file server, a set of client functions (one per HTTP method), and an interactive menu that sits on top of those functions. All networking goes through the plain `socket` module, with `threading` for concurrency. I didn't use any HTTP library (`http.server`, `http.client`, `urllib`, `requests` and so on), so every request and reply is built and parsed by hand.
 
 ## 1. How the code is organized
 
 ```
 server.py          Part 1: the HTTP/1.0 server
-client.py          Part 2: client functions + Part 3: menu and single-command mode
-test_project.py    Automated checks for every case in Section 6 (+ bonuses)
+client.py          Part 2: client functions, and Part 3: the menu and single-command mode
+test_project.py    Automated checks for every test case in Section 6, plus the bonuses
 server_files/      Server root: notes.txt, index.html, data.json, images/cat.png, private/secret.txt
-client_files/      Client's local folder: my_notes.txt, upload.png (downloads are saved here)
+client_files/      The client's local folder: my_notes.txt, upload.png (downloads also land here)
+.gitattributes     Keeps git from changing line endings in the sample files
 ```
 
 ### server.py (Part 1)
 
-| Piece | What it does |
+The main thread does one job: it binds the port, prints `Listening on port N`, and loops on `accept()`. Each accepted connection is handed to a new daemon thread, which runs `handle_connection()`. That worker reads the request, sends one reply, closes the socket and prints a log line. If anything unexpected goes wrong inside a worker, it is turned into a `500` reply, so one bad request can't take the server down.
+
+The main pieces are:
+
+| Function | What it does |
 |---|---|
-| `HTTPServer.serve_forever()` | **Main thread.** Binds the port, prints `Listening on port N`, and only calls `accept()`. Each connection is handed to a new daemon `threading.Thread`. |
-| `handle_connection()` | **Worker thread.** Reads the request, dispatches it, sends the reply, closes the socket and prints a log line. Any unexpected exception becomes a `500` reply, so the server never crashes. |
-| `read_head()` | Calls `recv()` in a loop until `\r\n\r\n` appears, because one `recv()` may return only part of the request. Any bytes after the blank line are the start of the body. |
-| `parse_head()` | Splits the request line. If it doesn't have exactly 3 parts, the reply is `400`. Headers go into a dict with lower-cased names. |
-| `read_body()` | For POST/PUT, reads exactly `Content-Length` bytes as raw bytes. A missing or non-numeric value gets `400`. |
-| `resolve()` | Percent-decodes the path, joins it to `server_files/`, and calls `os.path.realpath()` on the result. If the resolved path leaves the root, or its first component is `private`, the reply is `403`. |
-| `do_get / do_post / do_put / do_delete` | The five methods (HEAD is `do_get` with `head_only=True`). GET streams files in 64 KB chunks. A folder returns a sorted plain-text listing, with folder names ending in `/`. |
-| `lock_for(path)` + `atomic_write()` | One `threading.Lock` per file path, so two threads never write the same file at once. Writes go to a temp file and then `os.replace()`, so a reader never sees a half-written file. Missing parent folders are created. |
-| `send_head / send_response / send_error` | Build the status line plus `Date`, `Server`, `Content-Type` (from the file extension), `Content-Length` and `Connection: close`. Every error has a short plain-text body, e.g. `404 Not Found: /cat.png does not exist`. |
+| `read_head()` | Calls `recv()` in a loop until it sees `\r\n\r\n`, since one `recv()` can return part of a request. Anything after the blank line is the start of the body. |
+| `parse_head()` | Splits the request line into method, path and version. Anything other than exactly three parts gets `400`. Headers go into a dictionary with lowercase names, so lookups ignore case. |
+| `read_body()` | For POST and PUT, reads exactly `Content-Length` bytes and keeps them as raw bytes. A missing or non-numeric `Content-Length` gets `400`. |
+| `resolve()` | Decodes `%XX` escapes, joins the path onto `server_files/` and runs `os.path.realpath()` on the result. If the real path ends up outside the root, or inside `private/`, the reply is `403`. |
+| `do_get()`, `do_post()`, `do_put()`, `do_delete()` | One handler per method. HEAD reuses `do_get()` and skips the body. Files are streamed in 64 KB chunks. A folder returns a sorted plain-text listing, and sub-folder names end in `/`. |
+| `lock_for()`, `atomic_write()` | Each file path gets its own `threading.Lock`, so two threads never write the same file at once. An upload is written to a temporary file first and then moved into place with `os.replace()`, so a reader never sees a half-written file. Missing parent folders are created. |
+| `send_head()`, `send_response()`, `send_error()` | Write the status line and the required headers: `Date`, `Server`, `Content-Type` (chosen from the file extension), `Content-Length` and `Connection: close`. Every error reply has a short plain-text body, such as `404 Not Found: /cat.png does not exist`. |
 
 ### client.py (Parts 2 and 3)
 
-**Part 2.** The functions `http_get(host, port, path)`, `http_head(...)`, `http_post(host, port, path, local_file)`,
-`http_put(...)` and `http_delete(...)` all go through `_send_request()`. It opens a socket and writes the
-request text by hand (`GET /x HTTP/1.0\r\nHost: …\r\n\r\n`). It then reads until the server closes the
-connection and splits headers from body at `\r\n\r\n`. Each function returns a dict:
-`{ok, status, reason, status_line, headers, raw_headers, body, saved_to, error}`.
-These functions **never print**. If the server can't be reached (or a local file is missing), they
-return `error` instead of raising. `http_get` saves a successful file download into `client_files/`.
+Part 2 is the five functions `http_get(host, port, path)`, `http_head(host, port, path)`, `http_post(host, port, path, local_file)`, `http_put(host, port, path, local_file)` and `http_delete(host, port, path)`. They all call `_send_request()`, which opens a socket, writes the request text by hand (for example, `GET /notes.txt HTTP/1.0\r\nHost: localhost:8080\r\n\r\n`), reads until the server closes the connection, and splits the headers from the body at `\r\n\r\n`.
 
-**Part 3.** `run_single_command()` (CLI mode) and `run_menu()` (interactive menu) are the only code that
-prints. Every menu action calls a Part 2 function. Bad input (unknown option, empty path, missing local
-file) prints a message and returns to the menu. The whole loop is wrapped so the menu can't crash.
+Each function returns a dictionary with these keys: `ok`, `status`, `reason`, `status_line`, `headers`, `raw_headers`, `body`, `saved_to` and `error`. None of them print anything. If the server can't be reached, or a local file is missing, the function fills in `error` and returns normally instead of raising. `http_get` also saves a successful file download into `client_files/`.
 
-**How the layers connect:** menu/CLI → `http_*()` → `_send_request()` → TCP socket → server worker thread →
-`server_files/`.
+Part 3 is `run_single_command()` (command-line mode) and `run_menu()` (the interactive menu). These are the only places that print. Every menu action calls one of the Part 2 functions. Bad input, such as an unknown option, an empty path or a missing local file, prints a message and goes back to the menu. The menu loop also catches any unexpected exception, so it keeps running.
+
+The layers connect like this:
+
+```
+menu / command line  ->  http_get(), http_put(), ...  ->  _send_request()  ->  TCP socket
+    ->  server worker thread  ->  server_files/
+```
 
 ## 2. How to run
 
-Python 3.8+ is needed. Nothing has to be compiled or installed. Run these commands from the project folder.
+You need Python 3.8 or newer. There is nothing to compile or install. Run every command from the project folder.
+
+On Windows the interpreter is usually `python`. On macOS and Linux it is usually `python3`, so swap that in below if needed.
 
 ```bash
-python3 server.py 8080                     # start the server (Ctrl+C to stop)
-python3 server.py 8080 --rate-limit 0      # same, with rate limiting disabled
+python server.py 8080                      # start the server (Ctrl+C to stop)
+python server.py 8080 --rate-limit 0       # same, with rate limiting turned off
 
-python3 client.py localhost 8080           # interactive menu
-python3 client.py localhost 8080 GET    /notes.txt
-python3 client.py localhost 8080 HEAD   /images/cat.png
-python3 client.py localhost 8080 POST   /new.txt   my_notes.txt
-python3 client.py localhost 8080 PUT    /notes.txt my_notes.txt
-python3 client.py localhost 8080 DELETE /new.txt
-python3 client.py localhost 8080 FLOOD  /notes.txt 150     # rate-limit demo (bonus)
+python client.py localhost 8080            # interactive menu
+python client.py localhost 8080 GET    /notes.txt
+python client.py localhost 8080 HEAD   /images/cat.png
+python client.py localhost 8080 POST   /new.txt   my_notes.txt
+python client.py localhost 8080 PUT    /notes.txt my_notes.txt
+python client.py localhost 8080 DELETE /new.txt
+python client.py localhost 8080 FLOOD  /notes.txt 150    # rate-limit demo (bonus)
 
-python3 test_project.py                    # run all Section 6 checks automatically
+python test_project.py                     # run all of the Section 6 checks
 ```
 
-`local-file` is a name inside `client_files/`. In single-command mode the client prints the status line
-and headers. It then prints the body if it is text, or says where the file was saved if it is binary.
+The last argument, `local-file`, is a file name inside `client_files/`. In single-command mode the client prints the status line and headers. After that, it prints the body if it is text, or tells you where the file was saved if it is binary.
 
 ## 3. Test results (Section 6)
 
-### 3.1 Automated run: `python3 test_project.py`
+### 3.1 Automated run
+
+`test_project.py` starts its own copy of the server on a free port, runs every case from Section 6 through the Part 2 functions (and through raw sockets for the malformed requests), and then deletes the files it created.
 
 ```
+$ python test_project.py
 [PASS] GET /notes.txt status                                expected 200          got 200
 [PASS] GET /notes.txt content matches                       expected True         got True
 [PASS] GET /images/cat.png status                           expected 200          got 200
@@ -118,15 +121,16 @@ and headers. It then prints the body if it is text, or says where the file was s
 40/40 checks passed
 ```
 
-The concurrency test writes a random 20 MB file, downloads it from two threads at the same time, and
-compares both copies byte-for-byte. The slow-client test opens a connection that sends half a request
-and then stalls. A second client is still served right away, because each connection has its own thread.
+Two of these checks are worth explaining. For the concurrency test, the script writes a random 20 MB file, downloads it from two threads at the same time, and compares both copies with the original byte for byte. For the slow-client test, it opens a connection, sends half a request and then stops. A second client still gets its reply right away, because every connection has its own thread.
 
-### 3.2 Single-command mode (real terminal output; `Date` lines trimmed)
+### 3.2 Single-command mode
 
-**GET a text file and an image (200)**
+This is real terminal output. I removed the `Date` lines, and `...` marks headers that I cut to save space.
+
+GET a text file and an image (200):
+
 ```
-$ python3 client.py localhost 8080 GET /notes.txt
+$ python client.py localhost 8080 GET /notes.txt
 HTTP/1.0 200 OK
 Server: UTD-CS4390-PyHTTP/1.0
 Content-Type: text/plain
@@ -139,7 +143,7 @@ Hello from the CS/CE 4390 HTTP server!
 This is a plain text file served over raw TCP sockets using HTTP/1.0.
 Saved to client_files/notes.txt (109 bytes)
 
-$ python3 client.py localhost 8080 GET /images/cat.png
+$ python client.py localhost 8080 GET /images/cat.png
 HTTP/1.0 200 OK
 Content-Type: image/png
 Content-Length: 649
@@ -147,9 +151,10 @@ Content-Length: 649
 Saved to client_files/cat.png (649 bytes)
 ```
 
-**GET `/` and a sub-folder (200, plain-text listing)**
+GET `/` and a sub-folder (200, plain-text listing):
+
 ```
-$ python3 client.py localhost 8080 GET /
+$ python client.py localhost 8080 GET /
 HTTP/1.0 200 OK
 Content-Type: text/plain
 Content-Length: 48
@@ -160,7 +165,7 @@ index.html
 notes.txt
 private/
 
-$ python3 client.py localhost 8080 GET /images/
+$ python client.py localhost 8080 GET /images/
 HTTP/1.0 200 OK
 Content-Type: text/plain
 Content-Length: 8
@@ -168,9 +173,10 @@ Content-Length: 8
 cat.png
 ```
 
-**HEAD an existing file (200, headers only, correct Content-Length)**
+HEAD an existing file (200, headers only, correct `Content-Length`):
+
 ```
-$ python3 client.py localhost 8080 HEAD /images/cat.png
+$ python client.py localhost 8080 HEAD /images/cat.png
 HTTP/1.0 200 OK
 Server: UTD-CS4390-PyHTTP/1.0
 Content-Type: image/png
@@ -178,17 +184,18 @@ Content-Length: 649
 Connection: close
 ```
 
-**GET a missing file (404) · private and outside-root paths (403)**
+GET a missing file (404), a private file (403) and paths outside the root (403):
+
 ```
-$ python3 client.py localhost 8080 GET /missing.txt
+$ python client.py localhost 8080 GET /missing.txt
 HTTP/1.0 404 Not Found
 404 Not Found: /missing.txt does not exist
 
-$ python3 client.py localhost 8080 GET /private/secret.txt
+$ python client.py localhost 8080 GET /private/secret.txt
 HTTP/1.0 403 Forbidden
 403 Forbidden: /private/secret.txt is in a private folder
 
-$ python3 client.py localhost 8080 GET /../server.py
+$ python client.py localhost 8080 GET /../server.py
 HTTP/1.0 403 Forbidden
 403 Forbidden: /../server.py is outside the server root
 
@@ -197,24 +204,28 @@ $ curl -v --path-as-is http://localhost:8080/images/../../secret
 403 Forbidden: /images/../../secret is outside the server root
 ```
 
-**POST twice (201 then 409) · PUT twice (201 then 200)**
+The `--path-as-is` flag matters here. Without it, curl cleans up the `..` segments itself before sending the request, and the server never sees them.
+
+POST twice (201, then 409) and PUT twice (201, then 200):
+
 ```
-$ python3 client.py localhost 8080 POST /new.txt my_notes.txt
+$ python client.py localhost 8080 POST /new.txt my_notes.txt
 HTTP/1.0 201 Created
 201 Created: /new.txt (66 bytes)
-$ python3 client.py localhost 8080 POST /new.txt my_notes.txt
+$ python client.py localhost 8080 POST /new.txt my_notes.txt
 HTTP/1.0 409 Conflict
 409 Conflict: /new.txt already exists (use PUT to replace it)
 
-$ python3 client.py localhost 8080 PUT /put_test.png upload.png
+$ python client.py localhost 8080 PUT /put_test.png upload.png
 HTTP/1.0 201 Created
 201 Created: Created /put_test.png (7858 bytes)
-$ python3 client.py localhost 8080 PUT /put_test.png upload.png
+$ python client.py localhost 8080 PUT /put_test.png upload.png
 HTTP/1.0 200 OK
 200 OK: Replaced /put_test.png (7858 bytes)
 ```
 
-**Broken request line (400) · unknown method (501)**
+A broken request line (400) and an unknown method (501). These were sent with `nc`, which isn't installed on Windows by default. `test_project.py` sends the same raw bytes and checks the same replies, so it works as a substitute there.
+
 ```
 $ printf "HELLO\r\n\r\n" | nc localhost 8080
 HTTP/1.0 400 Bad Request
@@ -229,20 +240,22 @@ HTTP/1.0 501 Not Implemented
 501 Not Implemented: method BREW is not supported
 ```
 
-**DELETE twice (200 then 404) · DELETE inside `/private/` (403)**
+DELETE twice (200, then 404) and DELETE inside `/private/` (403):
+
 ```
-$ python3 client.py localhost 8080 DELETE /new.txt
+$ python client.py localhost 8080 DELETE /new.txt
 HTTP/1.0 200 OK
 200 OK: Deleted /new.txt
-$ python3 client.py localhost 8080 DELETE /new.txt
+$ python client.py localhost 8080 DELETE /new.txt
 HTTP/1.0 404 Not Found
 404 Not Found: /new.txt does not exist
-$ python3 client.py localhost 8080 DELETE /private/secret.txt
+$ python client.py localhost 8080 DELETE /private/secret.txt
 HTTP/1.0 403 Forbidden
 403 Forbidden: /private/secret.txt is in a private folder
 ```
 
-**Works with curl, since the server speaks real HTTP**
+Since the server speaks real HTTP, curl works against it too:
+
 ```
 $ curl -v http://localhost:8080/notes.txt
 > GET /notes.txt HTTP/1.1
@@ -256,7 +269,9 @@ $ curl -v http://localhost:8080/notes.txt
 Hello from the CS/CE 4390 HTTP server!
 ```
 
-### 3.3 Interactive menu (abridged; menu reprinted after every action)
+### 3.3 Interactive menu
+
+The menu is printed again after every action. I left those repeats out below. The notes in parentheses after some choices describe what I typed at the prompts that followed.
 
 ```
 ===== HTTP File Client  (connected to localhost:8080) =====
@@ -287,7 +302,7 @@ Choose an option: 4      (same again)
 Error 409: /menu_demo.txt already exists (use PUT to replace it)
 Choose an option: 5      (local upload.png -> /menu_demo.txt)
 200 OK: Replaced /menu_demo.txt on server (7,858 bytes)
-Choose an option: 6      (/menu_demo.txt, confirm y)
+Choose an option: 6      (/menu_demo.txt, confirmed with y)
 200 OK: Deleted /menu_demo.txt
 Choose an option: 6      (same again)
 Error 404: /menu_demo.txt does not exist
@@ -309,7 +324,7 @@ Choose an option: 0
 Goodbye!
 ```
 
-### 3.4 Server log (optional Section 2.8)
+### 3.4 Server log (optional, Section 2.8)
 
 ```
 Listening on port 8080
@@ -325,27 +340,35 @@ Shutting down...
 Saved 1 visitor record(s) to visitors.json
 ```
 
+The byte count in each line is the size of the body that was sent. That's why HEAD requests show 0.
+
 ## 4. Bonus features
 
-**Visitor tracking with cookies (+5).** A request without a known `visitor_id` cookie gets
-`Set-Cookie: visitor_id=<random uuid>; Path=/`. Every reply carries `X-Visit-Count: N`. The server tracks the
-first visit, the visit count, the last visit time and the last IP for each visitor. It writes this data to
-`visitors.json` on shutdown (Ctrl+C or SIGTERM) and loads it on startup. The client keeps its cookie in
-`.client_cookies.json` and sends it back with every request, so visits keep counting across client runs
-and server restarts. Browsers and `curl -b/-c` work the same way. Example `visitors.json`:
+### Visitor tracking with cookies
+
+When a request arrives without a `visitor_id` cookie the server recognizes, the reply includes `Set-Cookie: visitor_id=<random UUID>; Path=/`. Every reply also carries an `X-Visit-Count: N` header. For each visitor, the server keeps the first visit time, the visit count, the last visit time and the last IP address. It writes this to `visitors.json` when it shuts down (on Ctrl+C or SIGTERM) and reads it back on startup.
+
+The client saves its cookie in `.client_cookies.json` and sends it with every request, so the count keeps going across client runs and server restarts. Browsers and `curl -b/-c` behave the same way. Here is a sample `visitors.json`:
 
 ```json
-{ "002d621b5fcb4ed4a4c05d064ac36bb4": { "first_visit": "2026-11-26 18:42:18", "visits": 100,
-    "last_visit": "2026-11-26 18:42:18", "last_ip": "127.0.0.1" } }
+{
+  "002d621b5fcb4ed4a4c05d064ac36bb4": {
+    "first_visit": "2026-11-26 18:42:18",
+    "visits": 100,
+    "last_visit": "2026-11-26 18:42:18",
+    "last_ip": "127.0.0.1"
+  }
+}
 ```
 
-**Rate limiting (+5).** The limit is **100 requests per client IP per 60 seconds**, using a sliding window.
-It can be changed with `--rate-limit N`, and `0` turns it off. Requests over the limit get
-`429 Too Many Requests` with a `Retry-After: 60` header. To demonstrate it, use menu option 8 or `FLOOD`
-in single-command mode. In the run below, 2 requests had already been made in the same minute:
+### Rate limiting
+
+The limit is 100 requests per client IP in any 60-second window (a sliding window, not a fixed one-minute bucket). You can change it with `--rate-limit N`, and `--rate-limit 0` turns it off. A request over the limit gets `429 Too Many Requests` with a `Retry-After: 60` header.
+
+To see it work, use menu option 8 or the `FLOOD` command, which sends HEAD requests as fast as it can. In the run below, I had already made two requests earlier in the same minute, which is why the limit kicked in at request 99 instead of 101:
 
 ```
-$ python3 client.py localhost 8080 FLOOD /notes.txt 150
+$ python client.py localhost 8080 FLOOD /notes.txt 150
 Sent 150 requests:
   200: 98
   429: 52
@@ -354,15 +377,13 @@ Rate limit kicked in at request #99.
 
 ## 5. Design notes and known limitations
 
-* **Status-code order:** a malformed request line gets `400` first, then rate limiting (`429`), then an
-  unknown method (`501`), then path checks (`403`), then folder checks (`400`), then the method's own result.
-  HTTP methods are case-sensitive, so `get` gets `501`.
-* `GET` on a folder path without a trailing slash (e.g. `/images`) also returns the listing. The reply
-  has an extra `X-Directory-Listing: yes` header so the client doesn't save the listing as a file.
-* The folder listing hides the server's own temporary upload files and `.DS_Store`.
-* Upload bodies are held in memory before being written. This is fine for coursework-sized files, but a
-  multi-gigabyte upload would use that much RAM. Downloads are streamed, so they don't have this problem.
-* Rate limiting is per IP, so all clients on `localhost` share one limit. For long manual test sessions,
-  start the server with `--rate-limit 0`. (`test_project.py` starts its own servers and isn't affected.)
-* An idle connection is closed after 30 s, so a stalled client can't keep a worker thread forever.
-* No known bugs.
+- When a request has more than one problem, the server reports the first one it finds, in this order: a malformed request line (`400`), the rate limit (`429`), an unsupported method (`501`), a missing or invalid `Content-Length` on POST/PUT (`400`), a path outside the root or inside `private/` (`403`), POST/PUT/DELETE on a folder (`400`), and finally the result of the method itself.
+- Method names are case-sensitive, as the HTTP spec says, so `get` gets `501`.
+- A GET on a folder without a trailing slash, such as `/images`, still returns the listing. That reply carries an extra `X-Directory-Listing: yes` header, which tells the client not to save the listing as a file.
+- The folder listing hides the server's own temporary upload files and `.DS_Store`.
+- On Windows, file names aren't case-sensitive, so the server compares paths case-insensitively there. `/PRIVATE/secret.txt` gets `403` just like `/private/secret.txt`. Paths containing `:` are also refused on Windows, because drive letters and NTFS stream names (`::$DATA` and similar) could otherwise be used to get around the folder checks.
+- Windows won't replace or delete a file while another thread has it open. If a PUT or DELETE hits a file that is still being downloaded, the server retries for up to about one second before giving up with `500`.
+- An upload is held in memory until it has been fully received. That's fine for files of the size used here, but a multi-gigabyte upload would need that much RAM. Downloads are streamed, so they don't have this problem.
+- The rate limit is per IP address, which means every client on `localhost` shares a single limit. For long manual testing sessions, start the server with `--rate-limit 0`. `test_project.py` starts its own servers, so it isn't affected.
+- A connection that sits idle for 30 seconds is closed, so a stalled client can't hold a worker thread forever.
+- I'm not aware of any bugs.

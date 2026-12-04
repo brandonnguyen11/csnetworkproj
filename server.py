@@ -35,6 +35,8 @@ VISITORS_FILE = os.path.join(BASE_DIR, "visitors.json")
 SERVER_NAME = "UTD-CS4390-PyHTTP/1.0"
 SUPPORTED_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
 PRIVATE_DIR = "private"
+PRIVATE_ROOT = os.path.join(ROOT, PRIVATE_DIR)
+IS_WINDOWS = os.name == "nt"
 
 MAX_HEADER_BYTES = 64 * 1024     # refuse absurdly large header sections
 SOCKET_TIMEOUT = 30              # seconds a client may stay idle
@@ -69,6 +71,12 @@ CONTENT_TYPES = {
     ".json": "application/json",
     ".pdf": "application/pdf",
 }
+
+
+def is_within(path, folder):
+    """True if `path` is `folder` itself or anything inside it."""
+    path, folder = os.path.normcase(path), os.path.normcase(folder)
+    return path == folder or path.startswith(folder + os.sep)
 
 
 def content_type_for(path):
@@ -124,12 +132,44 @@ _locks_guard = threading.Lock()
 
 
 def lock_for(path):
+    # normcase so that /A.txt and /a.txt share a lock on Windows, where they
+    # are the same file.
+    path = os.path.normcase(path)
     with _locks_guard:
         lk = _locks.get(path)
         if lk is None:
             lk = threading.Lock()
             _locks[path] = lk
         return lk
+
+
+def replace_with_retry(src, dst, attempts=20, delay=0.05):
+    """os.replace(), retried briefly on Windows.
+
+    Windows refuses to replace or delete a file while another thread has it
+    open (for example, a GET that is still streaming it). The reader usually
+    finishes quickly, so wait a moment and try again.
+    """
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not IS_WINDOWS or i == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
+def remove_with_retry(path, attempts=20, delay=0.05):
+    """os.remove(), retried briefly on Windows (see replace_with_retry)."""
+    for i in range(attempts):
+        try:
+            os.remove(path)
+            return
+        except PermissionError:
+            if not IS_WINDOWS or i == attempts - 1:
+                raise
+            time.sleep(delay)
 
 
 def atomic_write(path, data):
@@ -139,7 +179,7 @@ def atomic_write(path, data):
     try:
         with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -239,7 +279,12 @@ class HTTPServer:
     def serve_forever(self):
         os.makedirs(os.path.join(ROOT, PRIVATE_DIR), exist_ok=True)
         lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if IS_WINDOWS:
+            # On Windows SO_REUSEADDR would let a second server silently share
+            # the port; this option makes the second bind fail instead.
+            lsock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         lsock.bind(("", self.port))
         lsock.listen(64)
         lsock.settimeout(1.0)  # wake up regularly so Ctrl+C is handled promptly
@@ -395,15 +440,22 @@ class HTTPServer:
                                  f"(got '{raw_path[:80]}')")
         if "\x00" in path:
             raise HTTPError(400, "400 Bad Request: path contains a NUL byte")
+        if IS_WINDOWS and ":" in path:
+            # Blocks drive letters ("/C:/...") and NTFS stream names
+            # ("/private::$INDEX_ALLOCATION/..."), which could dodge the
+            # checks below. Windows file names can't contain ':' anyway.
+            raise HTTPError(400, f"400 Bad Request: ':' is not allowed in a "
+                                 f"path ('{path[:80]}')")
 
-        rel = path.lstrip("/")
+        # Strip backslashes too: on Windows a leading "\\host\share" would make
+        # os.path.join() discard ROOT and point at a network share.
+        rel = path.lstrip("/\\")
         full = os.path.realpath(os.path.join(ROOT, rel))
-        if full != ROOT and not full.startswith(ROOT + os.sep):
+        # normcase makes the comparisons case-insensitive on Windows, so
+        # /PRIVATE/secret.txt is caught too. It does nothing on Linux/macOS.
+        if not is_within(full, ROOT):
             raise HTTPError(403, f"403 Forbidden: {path} is outside the server root")
-
-        rel_resolved = os.path.relpath(full, ROOT)
-        first = rel_resolved.split(os.sep, 1)[0]
-        if first == PRIVATE_DIR:
+        if is_within(full, PRIVATE_ROOT):
             raise HTTPError(403, f"403 Forbidden: {path} is in a private folder")
         if os.path.basename(full).startswith(TEMP_PREFIX):
             raise HTTPError(403, f"403 Forbidden: {path} is a temporary file")
@@ -450,8 +502,9 @@ class HTTPServer:
             f = open(full, "rb")
         except FileNotFoundError:
             raise HTTPError(404, f"404 Not Found: {path} does not exist")
-        except PermissionError:
-            raise HTTPError(403, f"403 Forbidden: {path} cannot be read")
+        except OSError as e:
+            raise HTTPError(500, f"500 Internal Server Error: could not read "
+                                 f"{path}: {e.strerror}")
         with f:
             size = os.fstat(f.fileno()).st_size
             self.send_head(conn, 200, content_type_for(full), size, extra)
@@ -488,7 +541,13 @@ class HTTPServer:
         with lock_for(full):
             if not os.path.isfile(full):
                 raise HTTPError(404, f"404 Not Found: {path} does not exist")
-            os.remove(full)
+            try:
+                remove_with_retry(full)
+            except FileNotFoundError:
+                raise HTTPError(404, f"404 Not Found: {path} does not exist")
+            except OSError as e:
+                raise HTTPError(500, f"500 Internal Server Error: could not "
+                                     f"delete {path}: {e.strerror}")
         msg = f"200 OK: Deleted {path}\n".encode()
         return 200, self.send_response(conn, 200, "text/plain", msg, extra)
 
@@ -498,9 +557,9 @@ class HTTPServer:
         except (NotADirectoryError, FileExistsError):
             raise HTTPError(400, f"400 Bad Request: a parent of {path} is a "
                                  f"file, not a folder")
-        except PermissionError:
-            raise HTTPError(403, f"403 Forbidden: cannot write {path}")
         except OSError as e:
+            # Includes PermissionError: a disk-level failure is the server's
+            # problem (500), not a forbidden path (403 is for root/private).
             raise HTTPError(500, f"500 Internal Server Error: could not write "
                                  f"{path}: {e.strerror}")
 
